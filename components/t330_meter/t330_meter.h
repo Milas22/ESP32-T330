@@ -25,6 +25,8 @@
 
 #include "esphome/core/component.h"
 #include "esphome/core/log.h"
+#include "esphome/core/helpers.h"
+#include "esphome/core/preferences.h"
 #include "esphome/components/sensor/sensor.h"
 #include "esphome/components/text_sensor/text_sensor.h"
 #include "esphome/components/network/util.h"
@@ -97,6 +99,22 @@ class T330Component : public PollingComponent {
     void set_extra_sensor(int i, sensor::Sensor *s)                  { extra_sensors_[i] = s; }
     void set_extra_text_sensor(int i, text_sensor::TextSensor *s)    { extra_text_sensors_[i] = s; }
     void set_dump_records(bool d)                                    { dump_records_ = d; }
+    void set_max_failures(int n)                                     { max_failures_ = n; }
+
+    // Sperre nach zu vielen Fehlversuchen aufheben und einmal ablesen
+    void release_lock() {
+        failures_ = 0;
+        ESP_LOGI(TAG, "Ablesung freigegeben");
+        update();
+    }
+
+    // Abfrageintervall zur Laufzeit aendern; der neue Takt beginnt nach einem vollen Intervall
+    void change_interval(uint32_t ms) {
+        if (ms == get_update_interval()) return;
+        set_update_interval(ms);
+        ESP_LOGI(TAG, "Abfrageintervall: %u min", (unsigned)(ms / 60000));
+        if (started_) schedule_poller_();
+    }
 
     float get_setup_priority() const override { return setup_priority::DATA; }
 
@@ -111,6 +129,14 @@ class T330Component : public PollingComponent {
         trigger_sem_ = xSemaphoreCreateBinary();
         data_mutex_  = xSemaphoreCreateMutex();
         uart_init_(2400);
+        // Der Poller startet erst nach der ersten Ablesung (loop), sobald das Netzwerk steht
+        stop_poller();
+        // Fehlversuche ueberleben Neustarts, sonst wuerde ein Neustart die Sperre aufheben
+        pref_ = global_preferences->make_preference<int>(fnv1_hash("t330_failures"));
+        int stored = 0;
+        if (pref_.load(&stored)) failures_ = stored;
+        saved_failures_ = failures_;
+        if (locked_()) set_status_(locked_text_());
         // Task auf Core 1 (App-Core) starten, nicht Core 0 (WiFi-Core)!
         // WiFi-Interrupts auf Core 0 unterbrechen den UART-TX-Interrupt-Handler,
         // was Luecken im IR-Preamble erzeugt und die Aufweckenergie reduziert.
@@ -121,11 +147,28 @@ class T330Component : public PollingComponent {
     }
 
     void update() override {
+        if (locked_()) {
+            ESP_LOGW(TAG, "Ablesung gesperrt, Freigabe noetig");
+            set_status_(locked_text_());
+            return;
+        }
         ESP_LOGI(TAG, "Triggering read cycle");
         xSemaphoreGive(trigger_sem_);
     }
 
     void loop() override {
+        if (!started_ && network::is_connected()) {
+            started_ = true;
+            ESP_LOGI(TAG, "Netzwerk steht - erste Ablesung");
+            update();
+            schedule_poller_();
+        }
+        if (failures_ != saved_failures_) {
+            saved_failures_ = failures_;
+            pref_.save(&saved_failures_);
+            global_preferences->sync();
+        }
+
         // Status publizieren (nach jedem Leseversuch, auch bei Fehler)
         if (status_ready_) {
             std::string st;
@@ -155,6 +198,26 @@ class T330Component : public PollingComponent {
     }
 
  private:
+    bool                started_        = false;
+    int                 max_failures_   = 10;
+    std::atomic<int>    failures_{0};
+    int                 saved_failures_ = 0;
+    ESPPreferenceObject pref_;
+
+    bool locked_() const { return failures_ >= max_failures_; }
+
+    std::string locked_text_() const {
+        char msg[64];
+        snprintf(msg, sizeof(msg), "GESPERRT nach %d Fehlversuchen - Freigabe noetig", max_failures_);
+        return msg;
+    }
+
+    // start_poller() liest schon nach wenigen Sekunden, darum erst nach einem Intervall starten
+    void schedule_poller_() {
+        stop_poller();
+        this->set_timeout("t330_poll", get_update_interval(), [this]() { this->start_poller(); });
+    }
+
     int  tx_pin_         = 4;
     int  rx_pin_         = 36;
     bool uart_installed_ = false;
@@ -198,6 +261,7 @@ class T330Component : public PollingComponent {
                 ESP_LOGW(TAG, "Netzwerk nicht verbunden - Abfrage uebersprungen");
                 continue;
             }
+            if (locked_()) continue;
             ESP_LOGI(TAG, "Task: starting meter read");
 
             // Kumulative Aufweckversuche ueber alle Zyklen:
@@ -209,6 +273,7 @@ class T330Component : public PollingComponent {
             T330Data data;
 
             if (read_meter_(data)) {
+                failures_ = 0;
                 total_seq1 = (int)data.seq1_attempts;
                 data.seq1_attempts = (float)total_seq1;
                 if (xSemaphoreTake(data_mutex_, pdMS_TO_TICKS(100)) == pdTRUE) {
@@ -220,20 +285,21 @@ class T330Component : public PollingComponent {
                 ESP_LOGI(TAG, "Task: read successful (seq1_total=%d)", total_seq1);
             } else {
                 total_seq1 += (int)data.seq1_attempts;
+                failures_++;
 
                 // Retry-Strategie: bis zu 2 Retries mit UART-Reset
-                //   Retry 1: nach  30s (kurze Pause + UART-Reset)
+                //   Retry 1: nach  60s (kurze Pause + UART-Reset)
                 //   Retry 2: nach 120s (laengere Pause fuer tiefen Schlaf)
                 bool retry_ok = false;
-                static const int retry_delays[] = {30, 120}; // Sekunden
+                static const int retry_delays[] = {60, 120}; // Sekunden
                 static const int max_retries = 2;
 
-                for (int r = 0; r < max_retries && !retry_ok; r++) {
+                for (int r = 0; r < max_retries && !retry_ok && !locked_(); r++) {
                     int delay_s = retry_delays[r];
                     ESP_LOGW(TAG, "Task: read failed - Retry %d/%d in %ds (seq1_total=%d)",
                              r + 1, max_retries, delay_s, total_seq1);
                     if (r == 0)
-                        set_status_("FEHLER: Ablesung fehlgeschlagen - Retry in 30s");
+                        set_status_("FEHLER: Ablesung fehlgeschlagen - Retry in 60s");
                     else
                         set_status_("FEHLER: Retry 1 fehlgeschlagen - Retry 2 in 120s");
 
@@ -242,6 +308,7 @@ class T330Component : public PollingComponent {
                     ESP_LOGI(TAG, "Task: starting retry %d/%d", r + 1, max_retries);
                     T330Data retry_data;
                     if (read_meter_(retry_data)) {
+                        failures_ = 0;
                         total_seq1 += (int)retry_data.seq1_attempts;
                         retry_data.seq1_attempts = (float)total_seq1;
                         if (xSemaphoreTake(data_mutex_, pdMS_TO_TICKS(100)) == pdTRUE) {
@@ -256,11 +323,12 @@ class T330Component : public PollingComponent {
                         retry_ok = true;
                     } else {
                         total_seq1 += (int)retry_data.seq1_attempts;
+                        failures_++;
                     }
                 }
 
                 if (!retry_ok) {
-                    set_status_("FEHLER: Ablesung fehlgeschlagen (auch nach 2 Retries)");
+                    set_status_(locked_() ? locked_text_() : std::string("FEHLER: Ablesung fehlgeschlagen (auch nach 2 Retries)"));
                     ESP_LOGW(TAG, "Task: all %d retries failed (seq1_total=%d)", max_retries, total_seq1);
                     // Totalausfall: nur seq1_attempts=0 publizieren (keine Messdaten)
                     T330Data fail_data;

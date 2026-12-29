@@ -41,6 +41,7 @@ CONF_READ_STATUS       = "read_status"
 CONF_SEQ1_ATTEMPTS     = "seq1_attempts"
 CONF_TIME_ID           = "time_id"
 CONF_DUMP_RECORDS      = "dump_records"
+CONF_MAX_FAILURES      = "max_failures"
 
 
 def _extra(unit=None, decimals=0, device_class=None, state_class=None, icon=None):
@@ -168,6 +169,7 @@ CONFIG_SCHEMA = (
             ),
             cv.Optional(CONF_TIME_ID): cv.use_id(RealTimeClock),
             cv.Optional(CONF_DUMP_RECORDS, default=False): cv.boolean,
+            cv.Optional(CONF_MAX_FAILURES, default=10): cv.int_range(min=1),
             **{cv.Optional(key): schema for key, schema in EXTRA_SENSORS.items()},
             **{cv.Optional(key): text_sensor.text_sensor_schema(entity_category="diagnostic")
                for key in EXTRA_TEXT_SENSORS},
@@ -184,6 +186,7 @@ async def to_code(config):
     cg.add(var.set_tx_pin(config[CONF_TX_PIN]))
     cg.add(var.set_rx_pin(config[CONF_RX_PIN]))
     cg.add(var.set_dump_records(config[CONF_DUMP_RECORDS]))
+    cg.add(var.set_max_failures(config[CONF_MAX_FAILURES]))
 
     for index, key in enumerate(EXTRA_SENSORS):
         if key in config:

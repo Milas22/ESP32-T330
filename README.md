@@ -151,6 +151,14 @@ Mit `dump_records: true` stehen die Datensätze (Storage 0 und 1) und die Rohdat
 
 ---
 
+## Verhalten bei Fehlern
+
+- Die erste Ablesung startet, sobald das Netzwerk steht; danach gilt das Abfrageintervall (Standard 30 min).
+- Nach einem Fehlschlag folgen Wiederholungen nach 60 s und 120 s.
+- Nach 10 Fehlversuchen in Folge (`max_failures`) ist die Ablesung gesperrt, auch über Neustarts. Freigabe: `release_lock()` (Button "Wärmezähler Freigabe").
+
+---
+
 ## Home Assistant
 
 Nach dem ersten Start erscheinen alle konfigurierten Sensoren automatisch unter dem Gerät **„Wärmezähler T330"**. Zusätzlich stehen bereit:
@@ -162,13 +170,13 @@ Nach dem ersten Start erscheinen alle konfigurierten Sensoren automatisch unter 
 
 ### Empfohlenes Abfrageintervall
 
-Der T330 überträgt bei jeder Abfrage ca. 4,5 KB Daten (27 Frames). Die Kommunikation dauert etwa 30 Sekunden. Ein Intervall von **5–60 Minuten** ist sinnvoll.
+Der T330 überträgt bei jeder Abfrage ca. 4,5 KB Daten (27 Frames). Die Kommunikation dauert etwa 30 Sekunden. Ein Intervall von **30–60 Minuten** ist sinnvoll.
 
 ```yaml
 # In t330.yaml – Abfrageintervall einstellen:
 # (Die Komponente erbt von PollingComponent, update_interval ist in __init__.py definiert)
 t330_meter:
-  update_interval: 15min
+  update_interval: 30min
 ```
 
 ---

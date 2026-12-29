@@ -64,7 +64,7 @@ t330_meter:
   id: t330
   tx_pin: 4
   rx_pin: 36
-  update_interval: 15min
+  update_interval: 30min
   time_id: ha_time
   dump_records: false   # true: Rohdaten aller Blöcke ins Log, dekodieren mit tools/t330_bloecke.py
 
@@ -142,26 +142,12 @@ number:
     min_value: 5
     max_value: 360
     step: 5
-    initial_value: 15
+    initial_value: 30
     optimistic: true
     restore_value: true
     entity_category: config
     on_value:
-      - lambda: |-
-          uint32_t ms = (uint32_t)(x * 60000);
-          if (ms == id(t330).get_update_interval()) return;
-          id(t330).set_update_interval(ms);
-          if (millis() < 60000) return;   // beim Start übernimmt der Poller den Wert selbst
-          id(t330).stop_poller();         // sonst gilt der neue Wert erst nach einem Neustart
-          id(restart_poller).execute();
-
-# Neuer Takt erst nach einem vollen Intervall: ein neu gestarteter Poller liest sonst sofort
-script:
-  - id: restart_poller
-    mode: restart
-    then:
-      - delay: !lambda return id(t330).get_update_interval();
-      - lambda: id(t330).start_poller();
+      - lambda: id(t330).change_interval((uint32_t)(x * 60000));
 
 sensor:
   - platform: uptime
@@ -178,5 +164,10 @@ button:
     icon: mdi:meter-electric
     on_press:
       - lambda: id(t330).update();
+  - platform: template
+    name: "Wärmezähler Freigabe"
+    icon: mdi:lock-open-check
+    on_press:
+      - lambda: id(t330).release_lock();
   - platform: restart
     name: "Gerät neu starten"

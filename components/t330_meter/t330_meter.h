@@ -502,7 +502,8 @@ class T330Component : public PollingComponent {
             uint8_t dif  = data[pos++];
             bool dif_ext = (dif >> 7) & 1;
             uint8_t  df  =  dif & 0x0F;
-            uint32_t stor = (dif >> 6) & 1;
+            uint32_t stor = (dif >> 6) & 1;          // Bit 6 = Storage Number (EN 13757-3)
+            uint8_t  fun  = (dif >> 4) & 3;          // Bits 5-4 = Function (0=Inst,1=Max,2=Min,3=Err)
             uint32_t tar = 0, su = 0; int dc = 0;
 
             while (dif_ext && dc < 10) {
@@ -554,7 +555,7 @@ class T330Component : public PollingComponent {
                 default: pos++; break;
             }
 
-            if (has && vt == 0 && stor == 0 && tar == 0 && su == 0) {
+            if (has && vt == 0 && stor == 0 && tar == 0 && su == 0 && fun == 0) {
                 double sv = (sc != 0.0) ? reading * sc : reading;
                 assign_(unit, sv, out);
             }

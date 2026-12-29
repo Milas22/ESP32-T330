@@ -143,6 +143,66 @@ t330_meter:
   seq1_attempts:
     name: "Aufweckversuche"
 
+  # Zusatzwerte, alle optional. dump_records: true schreibt jeden Datensatz (Storage 0/1) ins Log
+  dump_records: false
+
+  max_power_w:
+    name: "Maximale Heizleistung"
+
+  max_volume_flow:
+    name: "Maximaler Volumenstrom"
+
+  max_flow_temp:
+    name: "Maximale Vorlauftemperatur"
+
+  max_return_temp:
+    name: "Maximale Rücklauftemperatur"
+
+  previous_energy_kwh:
+    name: "Wärmeenergie Vorperiode"
+
+  previous_volume_qm:
+    name: "Wasservolumen Vorperiode"
+
+  previous_on_time:
+    name: "Einschaltzeit Vorperiode"
+
+  previous_operating_time:
+    name: "Betriebszeit Vorperiode"
+
+  on_time:
+    name: "Einschaltzeit"
+
+  averaging_duration:
+    name: "Mittelungsdauer"
+
+  access_number:
+    name: "Zugriffsnummer"
+
+  status:
+    name: "Status"
+
+  version_string:
+    name: "Version"
+
+  mbus_address:
+    name: "M-Bus Adresse"
+
+  meter_datetime:
+    name: "Zählerzeit"
+
+  max_power_datetime:
+    name: "Zeitpunkt Maximale Heizleistung"
+
+  max_volume_flow_datetime:
+    name: "Zeitpunkt Maximaler Volumenstrom"
+
+  max_flow_temp_datetime:
+    name: "Zeitpunkt Maximale Vorlauftemperatur"
+
+  max_return_temp_datetime:
+    name: "Zeitpunkt Maximale Rücklauftemperatur"
+
   fabrication_number:
     name: "Fabriknummer"
 

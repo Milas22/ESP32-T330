@@ -171,6 +171,14 @@ Alle Sensoren sind optional. Nicht benötigte Felder können einfach weggelassen
 
 ---
 
+### Zusatzwerte (optional)
+
+`max_power_w`, `max_volume_flow`, `max_flow_temp`, `max_return_temp`, `previous_energy_kwh`, `previous_volume_qm`, `previous_on_time`, `previous_operating_time`, `on_time`, `averaging_duration`, `access_number`, `status`, `version_string`, `mbus_address`, `meter_datetime`, `max_power_datetime`, `max_volume_flow_datetime`, `max_flow_temp_datetime`, `max_return_temp_datetime`.
+
+Beispiel in `esphome.yaml`. Mit `dump_records: true` steht jeder Datensatz des Zählers (Storage 0 und 1) im Log.
+
+---
+
 ## Home Assistant
 
 Nach dem ersten Start erscheinen alle konfigurierten Sensoren automatisch unter dem Gerät **„Wärmezähler T330"**. Zusätzlich stehen bereit:

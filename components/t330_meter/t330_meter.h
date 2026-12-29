@@ -59,6 +59,19 @@ struct T330Data {
     float activity_duration_s = NAN;
     float seq1_attempts       = NAN;
     std::string fabrication_number;
+    float extra[12] = {NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN};
+    std::string extra_text[7];
+};
+
+// Zusatzwerte; die Reihenfolge muss zu EXTRA_SENSORS / EXTRA_TEXT_SENSORS in __init__.py passen
+enum Extra {
+    MAX_POWER, MAX_FLOW, MAX_FLOW_TEMP, MAX_RETURN_TEMP,
+    PREV_ENERGY, PREV_VOLUME, PREV_ON_TIME, PREV_OPERATING_TIME,
+    ON_TIME, AVERAGING_DURATION, ACCESS_NUMBER, STATUS_BYTE, EXTRA_COUNT
+};
+enum ExtraText {
+    VERSION, MBUS_ADDRESS, METER_DATETIME, MAX_POWER_DATETIME, MAX_FLOW_DATETIME,
+    MAX_FLOW_TEMP_DATETIME, MAX_RETURN_TEMP_DATETIME, EXTRA_TEXT_COUNT
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -81,6 +94,9 @@ class T330Component : public PollingComponent {
     void set_read_status_sensor(text_sensor::TextSensor *s)  { read_status_sensor_ = s; }
     void set_seq1_attempts_sensor(sensor::Sensor *s)          { seq1_attempts_sensor_ = s; }
     void set_time(time::RealTimeClock *t)                    { time_ = t; }
+    void set_extra_sensor(int i, sensor::Sensor *s)                  { extra_sensors_[i] = s; }
+    void set_extra_text_sensor(int i, text_sensor::TextSensor *s)    { extra_text_sensors_[i] = s; }
+    void set_dump_records(bool d)                                    { dump_records_ = d; }
 
     float get_setup_priority() const override { return setup_priority::DATA; }
 
@@ -149,6 +165,10 @@ class T330Component : public PollingComponent {
     std::atomic<bool> data_ready_{false};
     std::atomic<bool> status_ready_{false};
     T330Data          pending_data_;
+    sensor::Sensor          *extra_sensors_[EXTRA_COUNT]           = {};
+    text_sensor::TextSensor *extra_text_sensors_[EXTRA_TEXT_COUNT] = {};
+    bool              dump_records_ = false;
+    std::string       version_;
     std::string       pending_status_;
 
     sensor::Sensor          *energy_kwh_sensor_        = nullptr;
@@ -341,6 +361,14 @@ class T330Component : public PollingComponent {
             for (int k = 0; k < n - 1; k++) {
                 if (resp[k] == 'N' && resp[k+1] == 'b') {
                     ESP_LOGI(TAG, "Seq1 OK - Versionsstring empfangen (%d Bytes, Versuch %d, preamble=%d)", n, i, (int)pre_len);
+                    // Version = laengster druckbarer Text in der Antwort (hinter dem Frame-Kopf)
+                    std::string run;
+                    version_.clear();
+                    for (int j = 7; j < n; j++) {
+                        if (resp[j] >= 32 && resp[j] <= 126) run.push_back((char)resp[j]);
+                        else run.clear();
+                        if (run.size() > version_.size()) version_ = run;
+                    }
                     return i;  // Anzahl der benoetigten Versuche
                 }
             }
@@ -461,6 +489,7 @@ class T330Component : public PollingComponent {
         std::vector<uint8_t> raw;
         if (!seq4_read_data_(raw)) { ESP_LOGW(TAG, "Abbruch nach Seq4"); return false; }
         ESP_LOGI(TAG, "Alle Sequenzen erfolgreich - starte Parser");
+        out.extra_text[VERSION] = version_;
         bool ok = parse_mbus_(raw, out);
         if (!ok) ESP_LOGW(TAG, "Parser: Keine Messwerte mit stor=0/tar=0/su=0 gefunden");
         return ok;
@@ -491,7 +520,82 @@ class T330Component : public PollingComponent {
     bool decode_rsp_ud_(const uint8_t *b, size_t len, T330Data &out) {
         if (len < 15) return false;
         if (b[2] != 0x72 && b[2] != 0x76) return false;
+        // Frame-Kopf: Zaehleradresse (BCD, LSB zuerst), Zugriffsnummer, Status
+        if (out.extra_text[MBUS_ADDRESS].empty()) {
+            char id[9];
+            snprintf(id, sizeof(id), "%02X%02X%02X%02X", b[6], b[5], b[4], b[3]);
+            out.extra_text[MBUS_ADDRESS] = id;
+        }
+        set_extra_(out, ACCESS_NUMBER, b[11]);
+        set_extra_(out, STATUS_BYTE, b[12]);
         return decode_data_blocks_(&b[15], len - 15, out);
+    }
+
+    // Je Ablesung zaehlt der erste Wert
+    static void set_extra_(T330Data &out, Extra i, double v) {
+        if (std::isnan(out.extra[i])) out.extra[i] = (float)v;
+    }
+
+    // Dauer in Stunden bzw. Sekunden, Einheit steckt im Namen (..._sec/_min/_hours/_days)
+    static double seconds_(const std::string &unit, double v) {
+        auto ends = [&](const char *s) {
+            size_t n = strlen(s);
+            return unit.size() >= n && unit.compare(unit.size() - n, n, s) == 0;
+        };
+        if (ends("_min"))   return v * 60;
+        if (ends("_hours")) return v * 3600;
+        if (ends("_days"))  return v * 86400;
+        return v;
+    }
+
+    // Zeitstempel Typ F (EN 13757-3), 4 Byte
+    static std::string datetime_(uint32_t raw) {
+        const unsigned minute = raw & 0x3F, hour = (raw >> 8) & 0x1F, day = (raw >> 16) & 0x1F;
+        const unsigned month = (raw >> 24) & 0x0F;
+        const unsigned year = 2000 + (((raw >> 21) & 0x07) | (((raw >> 28) & 0x0F) << 3));
+        if (minute > 59 || hour > 23 || day < 1 || month < 1 || month > 12) return "";
+        char buf[24];
+        snprintf(buf, sizeof(buf), "%04u-%02u-%02u %02u:%02u", year, month, day, hour, minute);
+        return buf;
+    }
+
+    // Maximalwerte (Function 1, Tarif 1), Vorperiode (Storage 1) und weitere Momentanwerte
+    void decode_extra_(const std::string &unit, double reading, double value, uint8_t df,
+                       uint32_t stor, uint32_t tar, uint32_t su, uint8_t fun, bool is_time,
+                       T330Data &out) {
+        if (su != 0) return;
+        const bool current  = fun == 0 && tar == 0 && stor == 0;
+        const bool previous = fun == 0 && tar == 0 && stor == 1;
+        const bool maximum  = fun == 1 && tar == 1 && stor == 0;
+
+        if (unit == "date_time" || is_time) {
+            if (df != 4) return;
+            int i = -1;
+            if (unit == "date_time" && current)              i = METER_DATETIME;
+            else if (maximum && unit == "power_w")           i = MAX_POWER_DATETIME;
+            else if (maximum && unit == "volume_flow_qm_h")  i = MAX_FLOW_DATETIME;
+            else if (maximum && unit == "flow_temp_c")       i = MAX_FLOW_TEMP_DATETIME;
+            else if (maximum && unit == "return_temp_c")     i = MAX_RETURN_TEMP_DATETIME;
+            if (i >= 0 && out.extra_text[i].empty()) out.extra_text[i] = datetime_((uint32_t)reading);
+            return;
+        }
+
+        const bool on_time   = unit.rfind("on_time_", 0) == 0;
+        const bool operating = unit.rfind("operating_time_", 0) == 0;
+        if (maximum) {
+            if (unit == "power_w")               set_extra_(out, MAX_POWER, value);
+            else if (unit == "volume_flow_qm_h") set_extra_(out, MAX_FLOW, value);
+            else if (unit == "flow_temp_c")      set_extra_(out, MAX_FLOW_TEMP, value);
+            else if (unit == "return_temp_c")    set_extra_(out, MAX_RETURN_TEMP, value);
+        } else if (previous) {
+            if (unit == "energy_kwh")     set_extra_(out, PREV_ENERGY, value);
+            else if (unit == "volume_qm") set_extra_(out, PREV_VOLUME, value);
+            else if (on_time)             set_extra_(out, PREV_ON_TIME, seconds_(unit, value) / 3600.0);
+            else if (operating)           set_extra_(out, PREV_OPERATING_TIME, seconds_(unit, value) / 3600.0);
+        } else if (current) {
+            if (on_time)                                  set_extra_(out, ON_TIME, seconds_(unit, value) / 3600.0);
+            else if (unit.rfind("avg_duration_", 0) == 0) set_extra_(out, AVERAGING_DURATION, seconds_(unit, value));
+        }
     }
 
     // ── DIF/VIF Datenblock-Decoder ────────────────────────────────────────────
@@ -526,7 +630,16 @@ class T330Component : public PollingComponent {
             std::string unit; double sc = 1.0; int vt = 0;
             decode_vif_(v, unit, sc, vt);
 
-            while (ve) { if (pos >= len) break; ve = (data[pos++] >> 7) & 1; }
+            // VIFE merken: manche kennzeichnen den Datensatz als Zeitpunkt
+            bool is_time = false;
+            std::string vife_hex;
+            while (ve) {
+                if (pos >= len) break;
+                const uint8_t e = data[pos++];
+                ve = (e >> 7) & 1;
+                if ((e & 0x7A) == 0x6A || (e & 0x7F) == 0x39) is_time = true;
+                if (dump_records_) { char h[4]; snprintf(h, sizeof(h), "%02X ", e); vife_hex += h; }
+            }
 
             if (vt == 1) {
                 if (pos >= len) break;
@@ -558,6 +671,16 @@ class T330Component : public PollingComponent {
             if (has && vt == 0 && stor == 0 && tar == 0 && su == 0 && fun == 0) {
                 double sv = (sc != 0.0) ? reading * sc : reading;
                 assign_(unit, sv, out);
+            }
+            if (has && vt == 0) {
+                const double value = (sc != 0.0) ? reading * sc : reading;
+                decode_extra_(unit, reading, value, df, stor, tar, su, fun, is_time, out);
+            }
+            if (has && dump_records_ && stor <= 1) {
+                ESP_LOGI(TAG, "Datensatz DIF=%02X VIF=%02X VIFE=%s st=%u tar=%u su=%u fun=%u roh=%.0f wert=%.3f %s",
+                         dif, vr, vife_hex.c_str(), (unsigned)stor, (unsigned)tar, (unsigned)su,
+                         (unsigned)fun, reading, (sc != 0.0) ? reading * sc : reading, unit.c_str());
+                vTaskDelay(pdMS_TO_TICKS(20));  // sonst verschluckt das Log Zeilen
             }
             continue;
 done:       break;
@@ -683,6 +806,10 @@ done:       break;
         if(operating_time_sensor_    &&!std::isnan(d.operating_time_h))    operating_time_sensor_->publish_state(d.operating_time_h);
         if(activity_duration_sensor_ &&!std::isnan(d.activity_duration_s)) activity_duration_sensor_->publish_state(d.activity_duration_s);
         if(seq1_attempts_sensor_     &&!std::isnan(d.seq1_attempts))       seq1_attempts_sensor_->publish_state(d.seq1_attempts);
+        for (int i = 0; i < EXTRA_COUNT; i++)
+            if (extra_sensors_[i] && !std::isnan(d.extra[i])) extra_sensors_[i]->publish_state(d.extra[i]);
+        for (int i = 0; i < EXTRA_TEXT_COUNT; i++)
+            if (extra_text_sensors_[i] && !d.extra_text[i].empty()) extra_text_sensors_[i]->publish_state(d.extra_text[i]);
         if(fabrication_sensor_       &&!d.fabrication_number.empty())      fabrication_sensor_->publish_state(d.fabrication_number);
 
         // Zeitstempel nur bei erfolgreicher Ablesung (nicht bei Totalausfall)

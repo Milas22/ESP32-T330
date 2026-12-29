@@ -490,6 +490,17 @@ class T330Component : public PollingComponent {
         if (!seq4_read_data_(raw)) { ESP_LOGW(TAG, "Abbruch nach Seq4"); return false; }
         ESP_LOGI(TAG, "Alle Sequenzen erfolgreich - starte Parser");
         out.extra_text[VERSION] = version_;
+        if (dump_records_) {
+            // Rohdaten aller Bloecke, zum Dekodieren am Rechner (tools/t330_bloecke.py)
+            for (size_t o = 0; o < raw.size(); o += 64) {
+                std::string hex;
+                for (size_t i = o; i < o + 64 && i < raw.size(); i++) {
+                    char h[3]; snprintf(h, sizeof(h), "%02X", raw[i]); hex += h;
+                }
+                ESP_LOGI(TAG, "RAW %04u %s", (unsigned)o, hex.c_str());
+                vTaskDelay(pdMS_TO_TICKS(50));
+            }
+        }
         bool ok = parse_mbus_(raw, out);
         if (!ok) ESP_LOGW(TAG, "Parser: Keine Messwerte mit stor=0/tar=0/su=0 gefunden");
         return ok;

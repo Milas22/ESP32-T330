@@ -25,6 +25,8 @@
 
 #include "esphome/core/component.h"
 #include "esphome/core/log.h"
+#include "esphome/core/helpers.h"
+#include "esphome/core/preferences.h"
 #include "esphome/components/sensor/sensor.h"
 #include "esphome/components/text_sensor/text_sensor.h"
 #include "esphome/components/network/util.h"
@@ -59,6 +61,19 @@ struct T330Data {
     float activity_duration_s = NAN;
     float seq1_attempts       = NAN;
     std::string fabrication_number;
+    float extra[12] = {NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN};
+    std::string extra_text[7];
+};
+
+// Zusatzwerte; die Reihenfolge muss zu EXTRA_SENSORS / EXTRA_TEXT_SENSORS in __init__.py passen
+enum Extra {
+    MAX_POWER, MAX_FLOW, MAX_FLOW_TEMP, MAX_RETURN_TEMP,
+    PREV_ENERGY, PREV_VOLUME, PREV_ON_TIME, PREV_OPERATING_TIME,
+    ON_TIME, AVERAGING_DURATION, ACCESS_NUMBER, STATUS_BYTE, EXTRA_COUNT
+};
+enum ExtraText {
+    VERSION, MBUS_ADDRESS, METER_DATETIME, MAX_POWER_DATETIME, MAX_FLOW_DATETIME,
+    MAX_FLOW_TEMP_DATETIME, MAX_RETURN_TEMP_DATETIME, EXTRA_TEXT_COUNT
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -81,6 +96,25 @@ class T330Component : public PollingComponent {
     void set_read_status_sensor(text_sensor::TextSensor *s)  { read_status_sensor_ = s; }
     void set_seq1_attempts_sensor(sensor::Sensor *s)          { seq1_attempts_sensor_ = s; }
     void set_time(time::RealTimeClock *t)                    { time_ = t; }
+    void set_extra_sensor(int i, sensor::Sensor *s)                  { extra_sensors_[i] = s; }
+    void set_extra_text_sensor(int i, text_sensor::TextSensor *s)    { extra_text_sensors_[i] = s; }
+    void set_dump_records(bool d)                                    { dump_records_ = d; }
+    void set_max_failures(int n)                                     { max_failures_ = n; }
+
+    // Sperre nach zu vielen Fehlversuchen aufheben und einmal ablesen
+    void release_lock() {
+        failures_ = 0;
+        ESP_LOGI(TAG, "Ablesung freigegeben");
+        update();
+    }
+
+    // Abfrageintervall zur Laufzeit aendern; der neue Takt beginnt nach einem vollen Intervall
+    void change_interval(uint32_t ms) {
+        if (ms == get_update_interval()) return;
+        set_update_interval(ms);
+        ESP_LOGI(TAG, "Abfrageintervall: %u min", (unsigned)(ms / 60000));
+        if (started_) schedule_poller_();
+    }
 
     float get_setup_priority() const override { return setup_priority::DATA; }
 
@@ -95,6 +129,14 @@ class T330Component : public PollingComponent {
         trigger_sem_ = xSemaphoreCreateBinary();
         data_mutex_  = xSemaphoreCreateMutex();
         uart_init_(2400);
+        // Der Poller startet erst nach der ersten Ablesung (loop), sobald das Netzwerk steht
+        stop_poller();
+        // Fehlversuche ueberleben Neustarts, sonst wuerde ein Neustart die Sperre aufheben
+        pref_ = global_preferences->make_preference<int>(fnv1_hash("t330_failures"));
+        int stored = 0;
+        if (pref_.load(&stored)) failures_ = stored;
+        saved_failures_ = failures_;
+        if (locked_()) set_status_(locked_text_());
         // Task auf Core 1 (App-Core) starten, nicht Core 0 (WiFi-Core)!
         // WiFi-Interrupts auf Core 0 unterbrechen den UART-TX-Interrupt-Handler,
         // was Luecken im IR-Preamble erzeugt und die Aufweckenergie reduziert.
@@ -105,11 +147,28 @@ class T330Component : public PollingComponent {
     }
 
     void update() override {
+        if (locked_()) {
+            ESP_LOGW(TAG, "Ablesung gesperrt, Freigabe noetig");
+            set_status_(locked_text_());
+            return;
+        }
         ESP_LOGI(TAG, "Triggering read cycle");
         xSemaphoreGive(trigger_sem_);
     }
 
     void loop() override {
+        if (!started_ && network::is_connected()) {
+            started_ = true;
+            ESP_LOGI(TAG, "Netzwerk steht - erste Ablesung");
+            update();
+            schedule_poller_();
+        }
+        if (failures_ != saved_failures_) {
+            saved_failures_ = failures_;
+            pref_.save(&saved_failures_);
+            global_preferences->sync();
+        }
+
         // Status publizieren (nach jedem Leseversuch, auch bei Fehler)
         if (status_ready_) {
             std::string st;
@@ -139,6 +198,26 @@ class T330Component : public PollingComponent {
     }
 
  private:
+    bool                started_        = false;
+    int                 max_failures_   = 10;
+    std::atomic<int>    failures_{0};
+    int                 saved_failures_ = 0;
+    ESPPreferenceObject pref_;
+
+    bool locked_() const { return failures_ >= max_failures_; }
+
+    std::string locked_text_() const {
+        char msg[64];
+        snprintf(msg, sizeof(msg), "GESPERRT nach %d Fehlversuchen - Freigabe noetig", max_failures_);
+        return msg;
+    }
+
+    // start_poller() liest schon nach wenigen Sekunden, darum erst nach einem Intervall starten
+    void schedule_poller_() {
+        stop_poller();
+        this->set_timeout("t330_poll", get_update_interval(), [this]() { this->start_poller(); });
+    }
+
     int  tx_pin_         = 4;
     int  rx_pin_         = 36;
     bool uart_installed_ = false;
@@ -149,6 +228,10 @@ class T330Component : public PollingComponent {
     std::atomic<bool> data_ready_{false};
     std::atomic<bool> status_ready_{false};
     T330Data          pending_data_;
+    sensor::Sensor          *extra_sensors_[EXTRA_COUNT]           = {};
+    text_sensor::TextSensor *extra_text_sensors_[EXTRA_TEXT_COUNT] = {};
+    bool              dump_records_ = false;
+    std::string       version_;
     std::string       pending_status_;
 
     sensor::Sensor          *energy_kwh_sensor_        = nullptr;
@@ -178,6 +261,7 @@ class T330Component : public PollingComponent {
                 ESP_LOGW(TAG, "Netzwerk nicht verbunden - Abfrage uebersprungen");
                 continue;
             }
+            if (locked_()) continue;
             ESP_LOGI(TAG, "Task: starting meter read");
 
             // Kumulative Aufweckversuche ueber alle Zyklen:
@@ -189,6 +273,7 @@ class T330Component : public PollingComponent {
             T330Data data;
 
             if (read_meter_(data)) {
+                failures_ = 0;
                 total_seq1 = (int)data.seq1_attempts;
                 data.seq1_attempts = (float)total_seq1;
                 if (xSemaphoreTake(data_mutex_, pdMS_TO_TICKS(100)) == pdTRUE) {
@@ -200,20 +285,21 @@ class T330Component : public PollingComponent {
                 ESP_LOGI(TAG, "Task: read successful (seq1_total=%d)", total_seq1);
             } else {
                 total_seq1 += (int)data.seq1_attempts;
+                failures_++;
 
                 // Retry-Strategie: bis zu 2 Retries mit UART-Reset
-                //   Retry 1: nach  30s (kurze Pause + UART-Reset)
+                //   Retry 1: nach  60s (kurze Pause + UART-Reset)
                 //   Retry 2: nach 120s (laengere Pause fuer tiefen Schlaf)
                 bool retry_ok = false;
-                static const int retry_delays[] = {30, 120}; // Sekunden
+                static const int retry_delays[] = {60, 120}; // Sekunden
                 static const int max_retries = 2;
 
-                for (int r = 0; r < max_retries && !retry_ok; r++) {
+                for (int r = 0; r < max_retries && !retry_ok && !locked_(); r++) {
                     int delay_s = retry_delays[r];
                     ESP_LOGW(TAG, "Task: read failed - Retry %d/%d in %ds (seq1_total=%d)",
                              r + 1, max_retries, delay_s, total_seq1);
                     if (r == 0)
-                        set_status_("FEHLER: Ablesung fehlgeschlagen - Retry in 30s");
+                        set_status_("FEHLER: Ablesung fehlgeschlagen - Retry in 60s");
                     else
                         set_status_("FEHLER: Retry 1 fehlgeschlagen - Retry 2 in 120s");
 
@@ -222,6 +308,7 @@ class T330Component : public PollingComponent {
                     ESP_LOGI(TAG, "Task: starting retry %d/%d", r + 1, max_retries);
                     T330Data retry_data;
                     if (read_meter_(retry_data)) {
+                        failures_ = 0;
                         total_seq1 += (int)retry_data.seq1_attempts;
                         retry_data.seq1_attempts = (float)total_seq1;
                         if (xSemaphoreTake(data_mutex_, pdMS_TO_TICKS(100)) == pdTRUE) {
@@ -236,11 +323,12 @@ class T330Component : public PollingComponent {
                         retry_ok = true;
                     } else {
                         total_seq1 += (int)retry_data.seq1_attempts;
+                        failures_++;
                     }
                 }
 
                 if (!retry_ok) {
-                    set_status_("FEHLER: Ablesung fehlgeschlagen (auch nach 2 Retries)");
+                    set_status_(locked_() ? locked_text_() : std::string("FEHLER: Ablesung fehlgeschlagen (auch nach 2 Retries)"));
                     ESP_LOGW(TAG, "Task: all %d retries failed (seq1_total=%d)", max_retries, total_seq1);
                     // Totalausfall: nur seq1_attempts=0 publizieren (keine Messdaten)
                     T330Data fail_data;
@@ -341,6 +429,14 @@ class T330Component : public PollingComponent {
             for (int k = 0; k < n - 1; k++) {
                 if (resp[k] == 'N' && resp[k+1] == 'b') {
                     ESP_LOGI(TAG, "Seq1 OK - Versionsstring empfangen (%d Bytes, Versuch %d, preamble=%d)", n, i, (int)pre_len);
+                    // Version = laengster druckbarer Text in der Antwort (hinter dem Frame-Kopf)
+                    std::string run;
+                    version_.clear();
+                    for (int j = 7; j < n - 2; j++) {  // ohne Pruefsumme und Endezeichen
+                        if (resp[j] >= 32 && resp[j] <= 126) run.push_back((char)resp[j]);
+                        else run.clear();
+                        if (run.size() > version_.size()) version_ = run;
+                    }
                     return i;  // Anzahl der benoetigten Versuche
                 }
             }
@@ -461,6 +557,18 @@ class T330Component : public PollingComponent {
         std::vector<uint8_t> raw;
         if (!seq4_read_data_(raw)) { ESP_LOGW(TAG, "Abbruch nach Seq4"); return false; }
         ESP_LOGI(TAG, "Alle Sequenzen erfolgreich - starte Parser");
+        out.extra_text[VERSION] = version_;
+        if (dump_records_) {
+            // Rohdaten aller Bloecke, zum Dekodieren am Rechner (tools/t330_bloecke.py)
+            for (size_t o = 0; o < raw.size(); o += 64) {
+                std::string hex;
+                for (size_t i = o; i < o + 64 && i < raw.size(); i++) {
+                    char h[3]; snprintf(h, sizeof(h), "%02X", raw[i]); hex += h;
+                }
+                ESP_LOGI(TAG, "RAW %04u %s", (unsigned)o, hex.c_str());
+                vTaskDelay(pdMS_TO_TICKS(50));
+            }
+        }
         bool ok = parse_mbus_(raw, out);
         if (!ok) ESP_LOGW(TAG, "Parser: Keine Messwerte mit stor=0/tar=0/su=0 gefunden");
         return ok;
@@ -491,7 +599,82 @@ class T330Component : public PollingComponent {
     bool decode_rsp_ud_(const uint8_t *b, size_t len, T330Data &out) {
         if (len < 15) return false;
         if (b[2] != 0x72 && b[2] != 0x76) return false;
+        // Frame-Kopf: Zaehleradresse (BCD, LSB zuerst), Zugriffsnummer, Status
+        if (out.extra_text[MBUS_ADDRESS].empty()) {
+            char id[9];
+            snprintf(id, sizeof(id), "%02X%02X%02X%02X", b[6], b[5], b[4], b[3]);
+            out.extra_text[MBUS_ADDRESS] = id;
+        }
+        set_extra_(out, ACCESS_NUMBER, b[11]);
+        set_extra_(out, STATUS_BYTE, b[12]);
         return decode_data_blocks_(&b[15], len - 15, out);
+    }
+
+    // Je Ablesung zaehlt der erste Wert
+    static void set_extra_(T330Data &out, Extra i, double v) {
+        if (std::isnan(out.extra[i])) out.extra[i] = (float)v;
+    }
+
+    // Dauer in Stunden bzw. Sekunden, Einheit steckt im Namen (..._sec/_min/_hours/_days)
+    static double seconds_(const std::string &unit, double v) {
+        auto ends = [&](const char *s) {
+            size_t n = strlen(s);
+            return unit.size() >= n && unit.compare(unit.size() - n, n, s) == 0;
+        };
+        if (ends("_min"))   return v * 60;
+        if (ends("_hours")) return v * 3600;
+        if (ends("_days"))  return v * 86400;
+        return v;
+    }
+
+    // Zeitstempel Typ F (EN 13757-3), 4 Byte
+    static std::string datetime_(uint32_t raw) {
+        const unsigned minute = raw & 0x3F, hour = (raw >> 8) & 0x1F, day = (raw >> 16) & 0x1F;
+        const unsigned month = (raw >> 24) & 0x0F;
+        const unsigned year = 2000 + (((raw >> 21) & 0x07) | (((raw >> 28) & 0x0F) << 3));
+        if (minute > 59 || hour > 23 || day < 1 || month < 1 || month > 12) return "";
+        char buf[24];
+        snprintf(buf, sizeof(buf), "%04u-%02u-%02u %02u:%02u", year, month, day, hour, minute);
+        return buf;
+    }
+
+    // Maximalwerte (Function 1, Tarif 1), Vorperiode (Storage 1) und weitere Momentanwerte
+    void decode_extra_(const std::string &unit, double reading, double value, uint8_t df,
+                       uint32_t stor, uint32_t tar, uint32_t su, uint8_t fun, bool is_time,
+                       T330Data &out) {
+        if (su != 0) return;
+        const bool current  = fun == 0 && tar == 0 && stor == 0;
+        const bool previous = fun == 0 && tar == 0 && stor == 1;
+        const bool maximum  = fun == 1 && tar == 1 && stor == 0;
+
+        if (unit == "date_time" || is_time) {
+            if (df != 4) return;
+            int i = -1;
+            if (unit == "date_time" && current)              i = METER_DATETIME;
+            else if (maximum && unit == "power_w")           i = MAX_POWER_DATETIME;
+            else if (maximum && unit == "volume_flow_qm_h")  i = MAX_FLOW_DATETIME;
+            else if (maximum && unit == "flow_temp_c")       i = MAX_FLOW_TEMP_DATETIME;
+            else if (maximum && unit == "return_temp_c")     i = MAX_RETURN_TEMP_DATETIME;
+            if (i >= 0 && out.extra_text[i].empty()) out.extra_text[i] = datetime_((uint32_t)reading);
+            return;
+        }
+
+        const bool on_time   = unit.rfind("on_time_", 0) == 0;
+        const bool operating = unit.rfind("operating_time_", 0) == 0;
+        if (maximum) {
+            if (unit == "power_w")               set_extra_(out, MAX_POWER, value);
+            else if (unit == "volume_flow_qm_h") set_extra_(out, MAX_FLOW, value);
+            else if (unit == "flow_temp_c")      set_extra_(out, MAX_FLOW_TEMP, value);
+            else if (unit == "return_temp_c")    set_extra_(out, MAX_RETURN_TEMP, value);
+        } else if (previous) {
+            if (unit == "energy_kwh")     set_extra_(out, PREV_ENERGY, value);
+            else if (unit == "volume_qm") set_extra_(out, PREV_VOLUME, value);
+            else if (on_time)             set_extra_(out, PREV_ON_TIME, seconds_(unit, value) / 3600.0);
+            else if (operating)           set_extra_(out, PREV_OPERATING_TIME, seconds_(unit, value) / 3600.0);
+        } else if (current) {
+            if (on_time)                                  set_extra_(out, ON_TIME, seconds_(unit, value) / 3600.0);
+            else if (unit.rfind("avg_duration_", 0) == 0) set_extra_(out, AVERAGING_DURATION, seconds_(unit, value));
+        }
     }
 
     // ── DIF/VIF Datenblock-Decoder ────────────────────────────────────────────
@@ -526,7 +709,16 @@ class T330Component : public PollingComponent {
             std::string unit; double sc = 1.0; int vt = 0;
             decode_vif_(v, unit, sc, vt);
 
-            while (ve) { if (pos >= len) break; ve = (data[pos++] >> 7) & 1; }
+            // VIFE merken: manche kennzeichnen den Datensatz als Zeitpunkt
+            bool is_time = false;
+            std::string vife_hex;
+            while (ve) {
+                if (pos >= len) break;
+                const uint8_t e = data[pos++];
+                ve = (e >> 7) & 1;
+                if ((e & 0x7A) == 0x6A || (e & 0x7F) == 0x39) is_time = true;
+                if (dump_records_) { char h[4]; snprintf(h, sizeof(h), "%02X ", e); vife_hex += h; }
+            }
 
             if (vt == 1) {
                 if (pos >= len) break;
@@ -558,6 +750,16 @@ class T330Component : public PollingComponent {
             if (has && vt == 0 && stor == 0 && tar == 0 && su == 0 && fun == 0) {
                 double sv = (sc != 0.0) ? reading * sc : reading;
                 assign_(unit, sv, out);
+            }
+            if (has && vt == 0) {
+                const double value = (sc != 0.0) ? reading * sc : reading;
+                decode_extra_(unit, reading, value, df, stor, tar, su, fun, is_time, out);
+            }
+            if (has && dump_records_ && stor <= 1) {
+                ESP_LOGI(TAG, "Datensatz DIF=%02X VIF=%02X VIFE=%s st=%u tar=%u su=%u fun=%u roh=%.0f wert=%.3f %s",
+                         dif, vr, vife_hex.c_str(), (unsigned)stor, (unsigned)tar, (unsigned)su,
+                         (unsigned)fun, reading, (sc != 0.0) ? reading * sc : reading, unit.c_str());
+                vTaskDelay(pdMS_TO_TICKS(20));  // sonst verschluckt das Log Zeilen
             }
             continue;
 done:       break;
@@ -683,6 +885,10 @@ done:       break;
         if(operating_time_sensor_    &&!std::isnan(d.operating_time_h))    operating_time_sensor_->publish_state(d.operating_time_h);
         if(activity_duration_sensor_ &&!std::isnan(d.activity_duration_s)) activity_duration_sensor_->publish_state(d.activity_duration_s);
         if(seq1_attempts_sensor_     &&!std::isnan(d.seq1_attempts))       seq1_attempts_sensor_->publish_state(d.seq1_attempts);
+        for (int i = 0; i < EXTRA_COUNT; i++)
+            if (extra_sensors_[i] && !std::isnan(d.extra[i])) extra_sensors_[i]->publish_state(d.extra[i]);
+        for (int i = 0; i < EXTRA_TEXT_COUNT; i++)
+            if (extra_text_sensors_[i] && !d.extra_text[i].empty()) extra_text_sensors_[i]->publish_state(d.extra_text[i]);
         if(fabrication_sensor_       &&!d.fabrication_number.empty())      fabrication_sensor_->publish_state(d.fabrication_number);
 
         // Zeitstempel nur bei erfolgreicher Ablesung (nicht bei Totalausfall)

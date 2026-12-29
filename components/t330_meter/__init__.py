@@ -40,6 +40,46 @@ CONF_LAST_READ         = "last_read"
 CONF_READ_STATUS       = "read_status"
 CONF_SEQ1_ATTEMPTS     = "seq1_attempts"
 CONF_TIME_ID           = "time_id"
+CONF_DUMP_RECORDS      = "dump_records"
+CONF_MAX_FAILURES      = "max_failures"
+
+
+def _extra(unit=None, decimals=0, device_class=None, state_class=None, icon=None):
+    args = {"accuracy_decimals": decimals}
+    for key, value in (("unit_of_measurement", unit), ("device_class", device_class),
+                       ("state_class", state_class), ("icon", icon)):
+        if value is not None:
+            args[key] = value
+    return sensor.sensor_schema(**args)
+
+
+# Reihenfolge = enum Extra in t330_meter.h
+EXTRA_SENSORS = {
+    "max_power_w": _extra("W", 0, DEVICE_CLASS_POWER, STATE_CLASS_MEASUREMENT),
+    "max_volume_flow": _extra("m\u00b3/h", 3, None, STATE_CLASS_MEASUREMENT, "mdi:water-pump"),
+    "max_flow_temp": _extra(UNIT_CELSIUS, 1, DEVICE_CLASS_TEMPERATURE, STATE_CLASS_MEASUREMENT),
+    "max_return_temp": _extra(UNIT_CELSIUS, 1, DEVICE_CLASS_TEMPERATURE, STATE_CLASS_MEASUREMENT),
+    # Stichtagswerte: ohne state_class, HA soll daraus keine Statistik bilden
+    "previous_energy_kwh": _extra(UNIT_KILOWATT_HOURS, 0, DEVICE_CLASS_ENERGY),
+    "previous_volume_qm": _extra("m\u00b3", 3, DEVICE_CLASS_WATER),
+    "previous_on_time": _extra(UNIT_HOUR, 0, DEVICE_CLASS_DURATION),
+    "previous_operating_time": _extra(UNIT_HOUR, 0, DEVICE_CLASS_DURATION),
+    "on_time": _extra(UNIT_HOUR, 0, DEVICE_CLASS_DURATION, STATE_CLASS_TOTAL_INCREASING),
+    "averaging_duration": _extra(UNIT_SECOND, 0, DEVICE_CLASS_DURATION, STATE_CLASS_MEASUREMENT),
+    "access_number": _extra(icon="mdi:counter"),
+    "status": _extra(icon="mdi:information-outline"),
+}
+
+# Reihenfolge = enum ExtraText in t330_meter.h
+EXTRA_TEXT_SENSORS = [
+    "version_string",
+    "mbus_address",
+    "meter_datetime",
+    "max_power_datetime",
+    "max_volume_flow_datetime",
+    "max_flow_temp_datetime",
+    "max_return_temp_datetime",
+]
 
 CONFIG_SCHEMA = (
     cv.Schema(
@@ -128,6 +168,11 @@ CONFIG_SCHEMA = (
                 entity_category="diagnostic",
             ),
             cv.Optional(CONF_TIME_ID): cv.use_id(RealTimeClock),
+            cv.Optional(CONF_DUMP_RECORDS, default=False): cv.boolean,
+            cv.Optional(CONF_MAX_FAILURES, default=10): cv.int_range(min=1),
+            **{cv.Optional(key): schema for key, schema in EXTRA_SENSORS.items()},
+            **{cv.Optional(key): text_sensor.text_sensor_schema(entity_category="diagnostic")
+               for key in EXTRA_TEXT_SENSORS},
         }
     )
     .extend(cv.polling_component_schema("30min"))
@@ -140,6 +185,17 @@ async def to_code(config):
 
     cg.add(var.set_tx_pin(config[CONF_TX_PIN]))
     cg.add(var.set_rx_pin(config[CONF_RX_PIN]))
+    cg.add(var.set_dump_records(config[CONF_DUMP_RECORDS]))
+    cg.add(var.set_max_failures(config[CONF_MAX_FAILURES]))
+
+    for index, key in enumerate(EXTRA_SENSORS):
+        if key in config:
+            s = await sensor.new_sensor(config[key])
+            cg.add(var.set_extra_sensor(index, s))
+    for index, key in enumerate(EXTRA_TEXT_SENSORS):
+        if key in config:
+            s = await text_sensor.new_text_sensor(config[key])
+            cg.add(var.set_extra_text_sensor(index, s))
 
     if CONF_ENERGY_KWH in config:
         s = await sensor.new_sensor(config[CONF_ENERGY_KWH])

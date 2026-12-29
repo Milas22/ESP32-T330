@@ -148,9 +148,20 @@ number:
     entity_category: config
     on_value:
       - lambda: |-
-          id(t330).set_update_interval((uint32_t)(x * 60000));
-          id(t330).stop_poller();   // sonst gilt der neue Wert erst nach einem Neustart
-          id(t330).start_poller();
+          uint32_t ms = (uint32_t)(x * 60000);
+          if (ms == id(t330).get_update_interval()) return;
+          id(t330).set_update_interval(ms);
+          if (millis() < 60000) return;   // beim Start übernimmt der Poller den Wert selbst
+          id(t330).stop_poller();         // sonst gilt der neue Wert erst nach einem Neustart
+          id(restart_poller).execute();
+
+# Neuer Takt erst nach einem vollen Intervall: ein neu gestarteter Poller liest sonst sofort
+script:
+  - id: restart_poller
+    mode: restart
+    then:
+      - delay: !lambda return id(t330).get_update_interval();
+      - lambda: id(t330).start_poller();
 
 sensor:
   - platform: uptime

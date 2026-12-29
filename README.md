@@ -12,7 +12,7 @@ ESPHome External Component für den **Landis+Gyr T330 / Ultraheat** Wärmezähle
 |---|---|
 | Wärmeenergie | kWh |
 | Wasservolumen | m³ |
-| Heizleistung | kW |
+| Heizleistung | W |
 | Volumenstrom | m³/h |
 | Vorlauftemperatur | °C |
 | Rücklauftemperatur | °C |
@@ -64,7 +64,7 @@ Seq4               Daten anfordern, zweiphasig lesen (siehe unten)
 
 Der T330 hat ein ungewöhnliches Sendeverhalten nach dem Daten-Request:
 
-- **Phase 1 – 2400 Baud (800 ms):** Der Zähler sendet zunächst Frame 0 mit den aktuellen Messwerten (`stor=0`) noch bei 2400 Baud.
+- **Phase 1 – 2400 Baud (800 ms):** Je nach Zähler kommt Frame 0 mit den aktuellen Messwerten (`stor=0`) noch bei 2400 Baud (an manchen Zählern kommt alles bei 9600 Baud).
 - **Phase 2 – 9600 Baud:** Der Zähler wechselt selbst auf 9600 Baud und sendet 27 weitere Frames mit Archivdaten (`stor=1..25`).
 
 **Warum ist Phase 1 notwendig?**
@@ -76,7 +76,7 @@ Der Parser verarbeitet alle empfangenen M-Bus-Frames (DIF/VIF-Dekodierung nach E
 
 ### FreeRTOS-Architektur
 
-Alle blockierenden UART-Operationen laufen in einem dedizierten **FreeRTOS-Task auf Core 0**. Der ESPHome-Hauptloop auf Core 1 wird nie blockiert, womit Task-Watchdog-Abstürze ausgeschlossen sind. Die Datenübergabe zwischen Task und Hauptloop erfolgt über Mutex und ein `volatile`-Flag.
+Alle blockierenden UART-Operationen laufen in einem dedizierten **FreeRTOS-Task auf Core 1**, getrennt vom ESPHome-Hauptloop, der dadurch nicht blockiert. Die Datenübergabe zwischen Task und Hauptloop erfolgt über Mutex und atomare Flags.
 
 ---
 
@@ -84,8 +84,8 @@ Alle blockierenden UART-Operationen laufen in einem dedizierten **FreeRTOS-Task 
 
 ```
 /config/esphome/
-├── t330.yaml
-├── secrets.yaml
+├── t330.yaml          (Kopie von t330.example.yaml)
+├── secrets.yaml       (Kopie von secrets.example.yaml)
 └── components/
     └── t330_meter/
         ├── __init__.py
@@ -100,16 +100,16 @@ Alle blockierenden UART-Operationen laufen in einem dedizierten **FreeRTOS-Task 
 
 Die Dateien aus diesem Repository in das ESPHome-Konfigurationsverzeichnis kopieren (üblicherweise `/config/esphome/` in Home Assistant).
 
-### 2. `secrets.yaml` anpassen
+### 2. `secrets.example.yaml` nach `secrets.yaml` kopieren und anpassen
 
 ```yaml
 api_encryption_key: "DEIN_32_BYTE_BASE64_KEY"
 ota_password: "DEIN_OTA_PASSWORT"
 ```
 
-### 3. `t330.yaml` anpassen
+### 3. `t330.example.yaml` nach `t330.yaml` kopieren und anpassen
 
-Statische IP, Gateway und Subnetz auf das eigene Netzwerk einstellen:
+Ohne weitere Angabe per DHCP. Für eine feste IP:
 
 ```yaml
 ethernet:
@@ -137,37 +137,9 @@ Beim ersten Flash muss das Board per USB angeschlossen sein. Alle weiteren Updat
 
 ---
 
-## Konfiguration (`t330.yaml`)
+## Konfiguration
 
-```yaml
-t330_meter:
-  id: t330
-  tx_pin: 4
-  rx_pin: 36
-
-  energy_kwh:
-    name: "Wärmeenergie"
-  volume_qm:
-    name: "Wasservolumen"
-  power_kw:
-    name: "Heizleistung"
-  volume_flow:
-    name: "Volumenstrom"
-  flow_temp:
-    name: "Vorlauftemperatur"
-  return_temp:
-    name: "Rücklauftemperatur"
-  temp_diff:
-    name: "Temperaturspreizung"
-  operating_time:
-    name: "Betriebszeit"
-  activity_duration:
-    name: "Aktivitätsdauer"
-  fabrication_number:
-    name: "Fabriknummer"
-```
-
-Alle Sensoren sind optional. Nicht benötigte Felder können einfach weggelassen werden.
+Die vollständige Vorlage ist [`t330.example.yaml`](t330.example.yaml). Alle Sensoren sind optional.
 
 ---
 
@@ -175,7 +147,7 @@ Alle Sensoren sind optional. Nicht benötigte Felder können einfach weggelassen
 
 `max_power_w`, `max_volume_flow`, `max_flow_temp`, `max_return_temp`, `previous_energy_kwh`, `previous_volume_qm`, `previous_on_time`, `previous_operating_time`, `on_time`, `averaging_duration`, `access_number`, `status`, `version_string`, `mbus_address`, `meter_datetime`, `max_power_datetime`, `max_volume_flow_datetime`, `max_flow_temp_datetime`, `max_return_temp_datetime`.
 
-Beispiel in `esphome.yaml`. Mit `dump_records: true` steht jeder Datensatz des Zählers (Storage 0 und 1) im Log.
+Mit `dump_records: true` stehen die Datensätze (Storage 0 und 1) und die Rohdaten aller Blöcke im Log; `tools/t330_bloecke.py` dekodiert sie.
 
 ---
 
@@ -216,7 +188,7 @@ t330_meter:
 [I][t330_task]: Alle Sequenzen erfolgreich - starte Parser
 [I][t330_task]:   energy_kwh            = 15136.000 kWh
 [I][t330_task]:   volume_qm             = 204.0300 m3
-[I][t330_task]:   power_kw              = 700.000 kW
+[I][t330_task]:   power_w               = 700.0 W
 [I][t330_task]:   volume_flow_qm_h      = 0.0110 m3/h
 [I][t330_task]:   flow_temp_c           = 79.90 C
 [I][t330_task]:   return_temp_c         = 23.70 C

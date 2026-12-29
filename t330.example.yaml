@@ -1,0 +1,171 @@
+# ESPHome – Landis+Gyr T330 / Ultraheat
+# Vorlage: nach t330.yaml kopieren, secrets.example.yaml nach secrets.yaml.
+# Board: LilyGo T-Internet-POE V2 (ESP32, Ethernet). WLAN / ESP32-S3: siehe unten.
+#
+# IR-Kopf TX -> GPIO36 (RX), IR-Kopf RX -> GPIO4 (TX), VCC -> 3V3, GND -> GND
+
+esphome:
+  name: waermezaehler
+  friendly_name: "Wärmezähler T330"
+  min_version: 2025.11.0
+
+esp32:
+  board: esp32dev
+  framework:
+    type: esp-idf
+    advanced:
+      minimum_chip_revision: "3.1"
+      sram1_as_iram: true
+
+external_components:
+  - source:
+      type: local
+      path: components
+
+ethernet:
+  type: LAN8720
+  mdc_pin: GPIO23
+  mdio_pin: GPIO18
+  phy_addr: 0
+  clk:
+    mode: CLK_OUT
+    pin: GPIO17
+
+# ── Variante WLAN mit ESP32-S3 ────────────────────────────────────────────────
+# Block "ethernet" oben entfernen, "esp32" ersetzen und unten die Pins ändern:
+#
+# esp32:
+#   board: esp32-s3-devkitc-1
+#   framework:
+#     type: esp-idf
+# wifi:
+#   ssid: !secret wifi_ssid
+#   password: !secret wifi_password
+#
+# t330_meter: tx_pin: 1, rx_pin: 3
+# text_sensor: statt ethernet_info -> wifi_info
+
+logger:
+  level: INFO
+
+api:
+  encryption:
+    key: !secret api_encryption_key
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+time:
+  - platform: homeassistant
+    id: ha_time
+
+t330_meter:
+  id: t330
+  tx_pin: 4
+  rx_pin: 36
+  update_interval: 15min
+  time_id: ha_time
+  dump_records: false   # true: Rohdaten aller Blöcke ins Log, dekodieren mit tools/t330_bloecke.py
+
+  energy_kwh:
+    name: "Wärmeenergie"
+  volume_qm:
+    name: "Wasservolumen"
+  power_w:
+    name: "Heizleistung"
+  volume_flow:
+    name: "Volumenstrom"
+  flow_temp:
+    name: "Vorlauftemperatur"
+  return_temp:
+    name: "Rücklauftemperatur"
+  temp_diff:
+    name: "Temperaturspreizung"
+  operating_time:
+    name: "Betriebszeit"
+  activity_duration:
+    name: "Aktivitätsdauer"
+  fabrication_number:
+    name: "Fabriknummer"
+  seq1_attempts:
+    name: "Aufweckversuche"
+  last_read:
+    name: "Letzte Ablesung"
+  read_status:
+    name: "Lesestatus"
+
+  # ── Zusatzwerte, alle optional ──────────────────────────────────────────────
+  max_power_w:
+    name: "Maximale Heizleistung"
+  max_volume_flow:
+    name: "Maximaler Volumenstrom"
+  max_flow_temp:
+    name: "Maximale Vorlauftemperatur"
+  max_return_temp:
+    name: "Maximale Rücklauftemperatur"
+  previous_energy_kwh:
+    name: "Wärmeenergie Vorperiode"
+  previous_volume_qm:
+    name: "Wasservolumen Vorperiode"
+  previous_on_time:
+    name: "Einschaltzeit Vorperiode"
+  previous_operating_time:
+    name: "Betriebszeit Vorperiode"
+  on_time:
+    name: "Einschaltzeit"
+  averaging_duration:
+    name: "Mittelungsdauer"
+  access_number:
+    name: "Zugriffsnummer"
+  status:
+    name: "Status"
+  version_string:
+    name: "Version"
+  mbus_address:
+    name: "M-Bus Adresse"
+  meter_datetime:
+    name: "Zählerzeit"
+  max_power_datetime:
+    name: "Zeitpunkt Maximale Heizleistung"
+  max_volume_flow_datetime:
+    name: "Zeitpunkt Maximaler Volumenstrom"
+  max_flow_temp_datetime:
+    name: "Zeitpunkt Maximale Vorlauftemperatur"
+  max_return_temp_datetime:
+    name: "Zeitpunkt Maximale Rücklauftemperatur"
+
+number:
+  - platform: template
+    name: "Abfrageintervall"
+    unit_of_measurement: "min"
+    min_value: 5
+    max_value: 360
+    step: 5
+    initial_value: 15
+    optimistic: true
+    restore_value: true
+    entity_category: config
+    on_value:
+      - lambda: |-
+          id(t330).set_update_interval((uint32_t)(x * 60000));
+          id(t330).stop_poller();   // sonst gilt der neue Wert erst nach einem Neustart
+          id(t330).start_poller();
+
+sensor:
+  - platform: uptime
+    name: "Uptime"
+
+text_sensor:
+  - platform: ethernet_info
+    ip_address:
+      name: "IP Adresse"
+
+button:
+  - platform: template
+    name: "Wärmezähler ablesen"
+    icon: mdi:meter-electric
+    on_press:
+      - lambda: id(t330).update();
+  - platform: restart
+    name: "Gerät neu starten"

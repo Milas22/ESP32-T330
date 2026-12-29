@@ -364,7 +364,7 @@ class T330Component : public PollingComponent {
                     // Version = laengster druckbarer Text in der Antwort (hinter dem Frame-Kopf)
                     std::string run;
                     version_.clear();
-                    for (int j = 7; j < n; j++) {
+                    for (int j = 7; j < n - 2; j++) {  // ohne Pruefsumme und Endezeichen
                         if (resp[j] >= 32 && resp[j] <= 126) run.push_back((char)resp[j]);
                         else run.clear();
                         if (run.size() > version_.size()) version_ = run;
